@@ -189,20 +189,35 @@ export function App() {
     setStatusMessage(`Added track to "${pl.name}"`);
   };
 
+  const pollScanJob = async (initial: ScanJob): Promise<ScanJob> => {
+    let job = initial;
+    setLastJob(job);
+    while (job.status === "running") {
+      setStatusMessage(
+        `Scanning... scanned ${job.files_scanned} (+${job.files_added} / skipped ${job.files_skipped})`
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      job = await client.getScanJob(job.id);
+      setLastJob(job);
+    }
+    return job;
+  };
+
   const handleAddLocation = async (e: FormEvent) => {
     e.preventDefault();
     if (!newLocName.trim() || !newLocPath.trim()) return;
     const loc = await client.createStorageLocation(newLocName.trim(), newLocPath.trim());
     setNewLocPath("");
-    const job = await client.scanStorageLocation(loc.id);
-    setLastJob(job);
+    const initial = await client.scanStorageLocation(loc.id);
+    const job = await pollScanJob(initial);
+    setStatusMessage(`Scan ${job.status}: +${job.files_added} / skipped ${job.files_skipped}`);
     await loadLibrary();
   };
 
   const handleScan = async (id: string) => {
     setStatusMessage("Scanning...");
-    const job = await client.scanStorageLocation(id);
-    setLastJob(job);
+    const initial = await client.scanStorageLocation(id);
+    const job = await pollScanJob(initial);
     setStatusMessage(`Scan ${job.status}: +${job.files_added} / skipped ${job.files_skipped}`);
     await loadLibrary();
   };

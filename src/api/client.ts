@@ -269,6 +269,10 @@ export class EnfiladeClient {
     return this.request("POST", `/api/v1/storage-locations/${encodeURIComponent(id)}/scan`);
   }
 
+  getScanJob(id: string): Promise<ScanJob> {
+    return this.request("GET", `/api/v1/jobs/${encodeURIComponent(id)}`);
+  }
+
   private async tryRefresh(): Promise<boolean> {
     if (!this.refreshToken) return false;
     const resp = await fetch(`${this.baseUrl}/api/v1/auth/refresh`, {
