@@ -5,8 +5,10 @@ import {
   EnfiladeClient,
   type Playlist,
   type ScanJob,
+  type ServerInfo,
   type StorageLocation,
   type Track,
+  type UserProfile,
 } from "../api/client";
 import { PlayerEngine, type PlayerState, type QueueTrack } from "../player/engine";
 import { OfflineScrobbleQueue } from "../player/scrobbleQueue";
@@ -163,6 +165,11 @@ export function App() {
   const [player, setPlayer] = useState<PlayerState>(() => engine.getState());
   const [statusMessage, setStatusMessage] = useState("");
   const [albumMenu, setAlbumMenu] = useState<{ album: Album; x: number; y: number } | null>(null);
+  const [me, setMe] = useState<UserProfile | null>(null);
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  const [newUserName, setNewUserName] = useState("");
+  const [newUserPass, setNewUserPass] = useState("");
+  const [newUserRole, setNewUserRole] = useState<"member" | "admin">("member");
 
   useEffect(() => {
     return engine.subscribe((state) => {
@@ -229,6 +236,12 @@ export function App() {
       setFavoritePlaylistId(fav.id);
       setFavoriteTrackIds(new Set((favDetail.items || []).map((i) => i.track_id)));
       setLocations(locs.items);
+      const [profile, info] = await Promise.all([
+        client.getMe().catch(() => null),
+        client.getServerInfo().catch(() => null),
+      ]);
+      if (profile) setMe(profile);
+      if (info) setServerInfo(info);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "Failed to load library");
     }
@@ -841,6 +854,18 @@ export function App() {
         {tab === "library" && (
           <section>
             <h2>Storage & Scanning</h2>
+            {serverInfo && (
+              <div className="job-box" style={{ marginTop: 0, marginBottom: 16 }}>
+                <strong>{serverInfo.name} v{serverInfo.version}</strong>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+                  {Object.entries(serverInfo.features).map(([k, v]) => (
+                    <span key={k} className={v ? "chip active" : "chip"}>
+                      {k}: {v ? "on" : "off"}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             <form className="inline-form" onSubmit={handleAddLocation}>
               <input type="text" placeholder="Name" value={newLocName} onChange={(e) => setNewLocName(e.target.value)} />
               <input type="text" placeholder="/path/to/music" value={newLocPath} onChange={(e) => setNewLocPath(e.target.value)} />
@@ -850,10 +875,56 @@ export function App() {
               {locations.map((loc) => (
                 <li key={loc.id} className="list-row">
                   <span><strong>{loc.name}</strong> <span className="muted">({loc.health_status})</span></span>
-                  <button onClick={() => handleScan(loc.id)}>Rescan</button>
+                  <div className="actions">
+                    <button
+                      className="ghost"
+                      onClick={async () => {
+                        try {
+                          await client.testStorageLocation(loc.id);
+                          setStatusMessage(`"${loc.name}" probe OK`);
+                        } catch (err) {
+                          setStatusMessage(err instanceof Error ? err.message : "Probe failed");
+                        }
+                      }}
+                    >
+                      Test
+                    </button>
+                    <button onClick={() => handleScan(loc.id)}>Rescan</button>
+                  </div>
                 </li>
               ))}
             </ul>
+            {me?.role === "admin" && (
+              <div style={{ marginTop: 20 }}>
+                <h3>Create User</h3>
+                <form
+                  className="inline-form"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!newUserName.trim() || newUserPass.length < 8) {
+                      setStatusMessage("Username required and password must be at least 8 characters.");
+                      return;
+                    }
+                    try {
+                      const u = await client.createUser(newUserName.trim(), newUserPass, newUserRole);
+                      setNewUserName("");
+                      setNewUserPass("");
+                      setStatusMessage(`Created user "${u.username}" (${u.role})`);
+                    } catch (err) {
+                      setStatusMessage(err instanceof Error ? err.message : "Failed to create user");
+                    }
+                  }}
+                >
+                  <input type="text" placeholder="Username" value={newUserName} onChange={(e) => setNewUserName(e.target.value)} required />
+                  <input type="password" placeholder="Password (min 8 chars)" value={newUserPass} onChange={(e) => setNewUserPass(e.target.value)} required />
+                  <select value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as "member" | "admin")}>
+                    <option value="member">member</option>
+                    <option value="admin">admin</option>
+                  </select>
+                  <button type="submit">Create User</button>
+                </form>
+              </div>
+            )}
             {lastJob && (
               <div className="job-box">
                 <strong>Last Scan ({lastJob.status}):</strong> scanned {lastJob.files_scanned}, added {lastJob.files_added}, skipped {lastJob.files_skipped}, missing {lastJob.files_missing}

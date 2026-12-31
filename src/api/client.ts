@@ -130,6 +130,12 @@ export interface ServerInfo {
   features: Record<string, boolean>;
 }
 
+export interface UserProfile {
+  id: string;
+  username: string;
+  role: string;
+}
+
 export class EnfiladeClient {
   private baseUrl: string;
   private accessToken = "";
@@ -161,6 +167,18 @@ export class EnfiladeClient {
 
   getServerInfo(): Promise<ServerInfo> {
     return this.request<ServerInfo>("GET", "/api/v1/server/info", undefined, false);
+  }
+
+  getMe(): Promise<UserProfile> {
+    return this.request<UserProfile>("GET", "/api/v1/users/me");
+  }
+
+  createUser(username: string, password: string, role: "member" | "admin"): Promise<UserProfile> {
+    return this.request<UserProfile>("POST", "/api/v1/users", { username, password, role });
+  }
+
+  testStorageLocation(id: string): Promise<unknown> {
+    return this.request("POST", `/api/v1/storage-locations/${encodeURIComponent(id)}/test`);
   }
 
   async login(username: string, password: string): Promise<TokenResponse> {
