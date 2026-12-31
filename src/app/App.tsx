@@ -9,6 +9,7 @@ import {
   type Track,
 } from "../api/client";
 import { PlayerEngine, type PlayerState, type QueueTrack } from "../player/engine";
+import { OfflineScrobbleQueue } from "../player/scrobbleQueue";
 
 function formatTime(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -119,6 +120,7 @@ export function App() {
   );
 
   const engine = useMemo(() => new PlayerEngine(), []);
+  const scrobbleQueue = useMemo(() => new OfflineScrobbleQueue(), []);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeTrackRef = useRef<string | null>(null);
   const scrobbledRef = useRef<string | null>(null);
@@ -290,6 +292,31 @@ export function App() {
     });
     return copy;
   }, [tracks, sortMode]);
+
+  const recordOrQueuePlaybackEvent = (trackId: string, playedMs: number, positionMs: number, completed: boolean) => {
+    const startedAt = new Date().toISOString();
+    void client.recordPlaybackEvent(trackId, playedMs, positionMs, completed, startedAt).catch(() => {
+      scrobbleQueue.enqueue({
+        track_id: trackId,
+        played_ms: Math.round(playedMs),
+        position_ms: Math.round(positionMs),
+        completed,
+        started_at: startedAt,
+      });
+    });
+  };
+
+  useEffect(() => {
+    if (!authenticated) return;
+    const flush = () => {
+      void scrobbleQueue.flush((ev) =>
+        client.recordPlaybackEvent(ev.track_id, ev.played_ms, ev.position_ms, ev.completed, ev.started_at).then(() => undefined),
+      );
+    };
+    flush();
+    window.addEventListener("online", flush);
+    return () => window.removeEventListener("online", flush);
+  }, [authenticated, client, scrobbleQueue]);
 
   useEffect(() => {
     if (authenticated) {
@@ -497,14 +524,14 @@ export function App() {
             const effectiveDur = durMs || currentTrack.durationMs;
             if (posMs >= scrobbleThresholdMs(effectiveDur)) {
               scrobbledRef.current = currentTrack.id;
-              void client.recordPlaybackEvent(currentTrack.id, posMs, posMs, false).catch(() => undefined);
+              recordOrQueuePlaybackEvent(currentTrack.id, posMs, posMs, false);
             }
           }
         }}
         onEnded={() => {
           if (currentTrack) {
             scrobbledRef.current = null;
-            void client.recordPlaybackEvent(currentTrack.id, currentTrack.durationMs, currentTrack.durationMs, true).catch(() => undefined);
+            recordOrQueuePlaybackEvent(currentTrack.id, currentTrack.durationMs, currentTrack.durationMs, true);
           }
           const repeatOne = player.repeatMode === "one";
           engine.next(true);
