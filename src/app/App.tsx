@@ -162,6 +162,7 @@ export function App() {
   const [showQueue, setShowQueue] = useState(false);
   const [player, setPlayer] = useState<PlayerState>(() => engine.getState());
   const [statusMessage, setStatusMessage] = useState("");
+  const [albumMenu, setAlbumMenu] = useState<{ album: Album; x: number; y: number } | null>(null);
 
   useEffect(() => {
     return engine.subscribe((state) => {
@@ -668,11 +669,10 @@ export function App() {
                     <button
                       key={al.id}
                       className="card"
-                      title={!al.artwork_id ? "Right-click to fetch cover art from Cover Art Archive" : al.title}
+                      title={al.title}
                       onContextMenu={(e) => {
-                        if (al.artwork_id) return;
                         e.preventDefault();
-                        void handleFetchArtwork(al);
+                        setAlbumMenu({ album: al, x: e.clientX, y: e.clientY });
                       }}
                       onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
                     >
@@ -711,11 +711,10 @@ export function App() {
                 <button
                   key={al.id}
                   className="card"
-                  title={!al.artwork_id ? "Right-click to fetch cover art from Cover Art Archive" : al.title}
+                  title={al.title}
                   onContextMenu={(e) => {
-                    if (al.artwork_id) return;
                     e.preventDefault();
-                    void handleFetchArtwork(al);
+                    setAlbumMenu({ album: al, x: e.clientX, y: e.clientY });
                   }}
                   onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
                 >
@@ -977,6 +976,53 @@ export function App() {
           </button>
         </div>
       </footer>
+
+      {albumMenu && (
+        <div className="ctx-backdrop" onClick={() => setAlbumMenu(null)} onContextMenu={(e) => { e.preventDefault(); setAlbumMenu(null); }}>
+          <div
+            className="ctx-menu"
+            style={{ top: Math.min(albumMenu.y, window.innerHeight - 160), left: Math.min(albumMenu.x, window.innerWidth - 200) }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              className="ctx-item"
+              onClick={async () => {
+                const target = albumMenu.album;
+                setAlbumMenu(null);
+                const detail = await client.getAlbum(target.id);
+                setPlaySource({ kind: "album", album: detail.album || target, artistName: selectedArtist || undefined });
+                engine.playQueue(detail.tracks.map(toQueueTrack), 0);
+              }}
+            >
+              Play Album
+            </button>
+            <button
+              className="ctx-item"
+              onClick={async () => {
+                const target = albumMenu.album;
+                setAlbumMenu(null);
+                const detail = await client.getAlbum(target.id);
+                setPlaySource({ kind: "album", album: detail.album || target, artistName: selectedArtist || undefined });
+                engine.playQueue(shuffle(detail.tracks).map(toQueueTrack), 0);
+              }}
+            >
+              Shuffle Album
+            </button>
+            {!albumMenu.album.artwork_id && (
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  const target = albumMenu.album;
+                  setAlbumMenu(null);
+                  void handleFetchArtwork(target);
+                }}
+              >
+                Fetch Cover Art
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {pendingDeletePlaylist && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="del-pl-title">

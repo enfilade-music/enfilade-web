@@ -408,9 +408,9 @@ export class EnfiladeClient {
     if (!resp.ok) {
       let problem: ProblemDetails = {
         type: "about:blank",
-        title: resp.statusText,
+        title: resp.statusText || `HTTP ${resp.status}`,
         status: resp.status,
-        code: "HTTP_ERROR",
+        code: `HTTP_${resp.status}`,
       };
       try {
         problem = (await resp.json()) as ProblemDetails;
