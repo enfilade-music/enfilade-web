@@ -224,6 +224,10 @@ export class EnfiladeClient {
     return this.request<{ album: Album; tracks: Track[] }>("GET", `/api/v1/albums/${encodeURIComponent(id)}`);
   }
 
+  fetchAlbumArtwork(id: string): Promise<{ artwork_id: string; mbid: string; source: string }> {
+    return this.request("POST", `/api/v1/albums/${encodeURIComponent(id)}/fetch-artwork`);
+  }
+
   listTracks(limit = 100, cursor?: string): Promise<Page<Track>> {
     const q = new URLSearchParams({ limit: String(limit) });
     if (cursor) q.set("cursor", cursor);

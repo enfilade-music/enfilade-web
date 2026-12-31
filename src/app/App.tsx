@@ -387,6 +387,17 @@ export function App() {
     setAuthenticated(false);
   };
 
+  const handleFetchArtwork = async (album: Album) => {
+    setStatusMessage(`Fetching artwork for "${album.title}"...`);
+    try {
+      await client.fetchAlbumArtwork(album.id);
+      await loadLibrary();
+      setStatusMessage(`Artwork updated for "${album.title}"`);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Artwork fetch failed");
+    }
+  };
+
   const handleSearch = async (e: FormEvent) => {
     e.preventDefault();
     if (!searchQuery.trim()) return;
@@ -657,6 +668,12 @@ export function App() {
                     <button
                       key={al.id}
                       className="card"
+                      title={!al.artwork_id ? "Right-click to fetch cover art from Cover Art Archive" : al.title}
+                      onContextMenu={(e) => {
+                        if (al.artwork_id) return;
+                        e.preventDefault();
+                        void handleFetchArtwork(al);
+                      }}
                       onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
                     >
                       <Artwork client={client} artworkId={al.artwork_id} className="art-card" />
@@ -694,6 +711,12 @@ export function App() {
                 <button
                   key={al.id}
                   className="card"
+                  title={!al.artwork_id ? "Right-click to fetch cover art from Cover Art Archive" : al.title}
+                  onContextMenu={(e) => {
+                    if (al.artwork_id) return;
+                    e.preventDefault();
+                    void handleFetchArtwork(al);
+                  }}
                   onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
                 >
                   <Artwork client={client} artworkId={al.artwork_id} className="art-card" />
