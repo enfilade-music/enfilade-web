@@ -319,9 +319,21 @@ export function App() {
   }, [authenticated, client, scrobbleQueue]);
 
   useEffect(() => {
-    if (authenticated) {
+    if (!authenticated) return;
+    void loadLibrary();
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadLibrary();
+      }
+    }, 30_000);
+    const onFocus = () => {
       void loadLibrary();
-    }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [authenticated]);
 
   const handleLogin = async (e: FormEvent) => {
@@ -554,6 +566,9 @@ export function App() {
         </nav>
         <button className="shuffle-btn" disabled={tracks.length === 0} onClick={() => { setPlaySource({ kind: "all_tracks" }); engine.playQueue(shuffle(tracks).map(toQueueTrack), 0); }}>
           Shuffle All
+        </button>
+        <button className="ghost" onClick={() => void loadLibrary()}>
+          Refresh
         </button>
         <div className="sidebar-footer">
           <button className="ghost" onClick={handleLogout}>Sign out</button>
