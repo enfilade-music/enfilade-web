@@ -51,4 +51,21 @@ describe("PlayerEngine", () => {
     engine.setVolume(-1);
     expect(engine.getState().volume).toBe(0);
   });
+
+  it("supports repeat off, all, and one modes", () => {
+    const engine = new PlayerEngine();
+    engine.playQueue(tracks, 2);
+    expect(engine.getState().repeatMode).toBe("off");
+    expect(engine.next(true)).toBe(false);
+
+    engine.cycleRepeatMode();
+    expect(engine.getState().repeatMode).toBe("all");
+    expect(engine.next(true)).toBe(true);
+    expect(engine.getCurrentTrack()?.id).toBe("t1");
+
+    engine.cycleRepeatMode();
+    expect(engine.getState().repeatMode).toBe("one");
+    expect(engine.next(true)).toBe(true);
+    expect(engine.getCurrentTrack()?.id).toBe("t1");
+  });
 });

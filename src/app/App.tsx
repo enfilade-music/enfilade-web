@@ -29,7 +29,79 @@ function toQueueTrack(t: Track): QueueTrack {
   };
 }
 
-type Tab = "albums" | "artists" | "tracks" | "search" | "playlists" | "library";
+function shuffle<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function primaryArtist(t: Track): string {
+  return t.artists?.[0]?.trim() || "Unknown Artist";
+}
+
+function artistSortKey(name: string): string {
+  return name.trim().replace(/^(the|a)\s+/i, "").toLowerCase();
+}
+
+function artistSortBucket(key: string): number {
+  const ch = key.charAt(0);
+  if (ch >= "0" && ch <= "9") return 0;
+  if (ch >= "a" && ch <= "z") return 1;
+  return 2;
+}
+
+function compareArtistNames(a: string, b: string): number {
+  const ka = artistSortKey(a);
+  const kb = artistSortKey(b);
+  const ba = artistSortBucket(ka);
+  const bb = artistSortBucket(kb);
+  if (ba !== bb) return ba - bb;
+  return ka.localeCompare(kb);
+}
+
+function Artwork({
+  client,
+  artworkId,
+  className = "art-card",
+}: {
+  client: EnfiladeClient;
+  artworkId?: string;
+  className?: string;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (!artworkId) {
+      setSrc(null);
+      return;
+    }
+    void client.fetchArtworkObjectUrl(artworkId).then((url) => {
+      if (active) setSrc(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [client, artworkId]);
+
+  if (!src) return <div className={`${className} art-placeholder`} aria-hidden="true">♪</div>;
+  return <img src={src} alt="" className={className} />;
+}
+
+function scrobbleThresholdMs(durationMs: number): number {
+  if (durationMs <= 0) return 240_000;
+  return Math.min(Math.floor(durationMs / 2), 240_000);
+}
+
+type Tab = "artists" | "albums" | "tracks" | "search" | "playlists" | "library";
+type SortMode = "artist" | "title" | "album";
+type PlaySource =
+  | { kind: "all_tracks" }
+  | { kind: "album"; album: Album; artistName?: string }
+  | { kind: "artist"; artistName: string }
+  | { kind: "playlist"; playlist: Playlist };
 
 export function App() {
   const client = useMemo(
@@ -49,6 +121,7 @@ export function App() {
   const engine = useMemo(() => new PlayerEngine(), []);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeTrackRef = useRef<string | null>(null);
+  const scrobbledRef = useRef<string | null>(null);
 
   const [serverUrl, setServerUrl] = useState(() => localStorage.getItem("enfilade_server_url") || "");
   const [username, setUsername] = useState("");
@@ -64,12 +137,19 @@ export function App() {
     return false;
   });
 
-  const [tab, setTab] = useState<Tab>("albums");
+  const [tab, setTab] = useState<Tab>("artists");
   const [albums, setAlbums] = useState<Album[]>([]);
-  const [artists, setArtists] = useState<Artist[]>([]);
+  const [, setArtists] = useState<Artist[]>([]);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [selectedAlbum, setSelectedAlbum] = useState<{ album: Album; tracks: Track[] } | null>(null);
+  const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [sortMode, setSortMode] = useState<SortMode>("artist");
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [favoritePlaylistId, setFavoritePlaylistId] = useState<string | null>(null);
+  const [favoriteTrackIds, setFavoriteTrackIds] = useState<Set<string>>(() => new Set());
+  const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
+  const [pendingDeletePlaylist, setPendingDeletePlaylist] = useState<Playlist | null>(null);
+  const [playSource, setPlaySource] = useState<PlaySource | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [locations, setLocations] = useState<StorageLocation[]>([]);
   const [newLocName, setNewLocName] = useState("Main Library");
@@ -121,21 +201,95 @@ export function App() {
   const loadLibrary = async () => {
     try {
       const [al, ar, tr, pl, locs] = await Promise.all([
-        client.listAlbums(),
+        client.listAllAlbums(),
         client.listArtists(),
-        client.listTracks(),
+        client.listAllTracks(),
         client.listPlaylists(),
         client.listStorageLocations(),
       ]);
-      setAlbums(al.items);
+      let fav = pl.items.find((p) => p.name.toLowerCase() === "favorites");
+      let finalPlaylists = pl.items;
+      if (!fav) {
+        fav = await client.createPlaylist("Favorites");
+        finalPlaylists = (await client.listPlaylists()).items;
+      }
+      finalPlaylists = [...finalPlaylists].sort((a, b) => {
+        const af = a.name.toLowerCase() === "favorites" ? 0 : 1;
+        const bf = b.name.toLowerCase() === "favorites" ? 0 : 1;
+        return af !== bf ? af - bf : a.name.localeCompare(b.name);
+      });
+      const favDetail = await client.getPlaylist(fav.id);
+      setAlbums(al);
       setArtists(ar.items);
-      setTracks(tr.items);
-      setPlaylists(pl.items);
+      setTracks(tr);
+      setPlaylists(finalPlaylists);
+      setFavoritePlaylistId(fav.id);
+      setFavoriteTrackIds(new Set((favDetail.items || []).map((i) => i.track_id)));
       setLocations(locs.items);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "Failed to load library");
     }
   };
+
+  const sortedAlbums = useMemo(() => {
+    const copy = [...albums];
+    copy.sort((a, b) => {
+      if (sortMode === "artist") {
+        const c = compareArtistNames(a.artist_name || "Unknown Artist", b.artist_name || "Unknown Artist");
+        if (c !== 0) return c;
+      }
+      return a.title.localeCompare(b.title);
+    });
+    return copy;
+  }, [albums, sortMode]);
+
+  const artistsSummary = useMemo(() => {
+    const map = new Map<string, { name: string; trackCount: number; albums: Set<string>; artworkId?: string }>();
+    for (const t of tracks) {
+      const name = primaryArtist(t);
+      const entry = map.get(name) || { name, trackCount: 0, albums: new Set<string>(), artworkId: t.artwork_id };
+      entry.trackCount += 1;
+      if (t.album_title) entry.albums.add(t.album_title);
+      if (!entry.artworkId && t.artwork_id) entry.artworkId = t.artwork_id;
+      map.set(name, entry);
+    }
+    return Array.from(map.values()).sort((a, b) => compareArtistNames(a.name, b.name));
+  }, [tracks]);
+
+  const selectedArtistTracks = useMemo(() => {
+    if (!selectedArtist) return [];
+    return tracks
+      .filter((t) => primaryArtist(t) === selectedArtist)
+      .sort((a, b) => (a.album_title || "").localeCompare(b.album_title || "") || (a.track_number || 0) - (b.track_number || 0) || a.title.localeCompare(b.title));
+  }, [selectedArtist, tracks]);
+
+  const selectedArtistAlbums = useMemo(() => {
+    if (!selectedArtist) return [];
+    const albumTitles = new Set(selectedArtistTracks.map((t) => t.album_title).filter(Boolean));
+    return albums
+      .filter((al) => (al.artist_name || "").trim() === selectedArtist || (albumTitles.has(al.title) && selectedArtistTracks.some((t) => t.album_title === al.title)))
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [selectedArtist, albums, selectedArtistTracks]);
+
+  const sortedTracks = useMemo(() => {
+    const copy = [...tracks];
+    copy.sort((a, b) => {
+      if (sortMode === "artist") {
+        const ac = compareArtistNames(primaryArtist(a), primaryArtist(b));
+        if (ac !== 0) return ac;
+        const alc = (a.album_title || "").localeCompare(b.album_title || "");
+        if (alc !== 0) return alc;
+        return (a.track_number || 0) - (b.track_number || 0) || a.title.localeCompare(b.title);
+      }
+      if (sortMode === "album") {
+        const alc = (a.album_title || "").localeCompare(b.album_title || "");
+        if (alc !== 0) return alc;
+        return (a.track_number || 0) - (b.track_number || 0) || a.title.localeCompare(b.title);
+      }
+      return a.title.localeCompare(b.title);
+    });
+    return copy;
+  }, [tracks, sortMode]);
 
   useEffect(() => {
     if (authenticated) {
@@ -155,6 +309,36 @@ export function App() {
       setAuthenticated(true);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Login failed");
+    }
+  };
+
+  const openArtist = (name: string) => {
+    setSelectedAlbum(null);
+    setSelectedPlaylist(null);
+    setSelectedArtist(name);
+    setTab("artists");
+  };
+
+  const openPlaySource = async () => {
+    if (!playSource) return;
+    if (playSource.kind === "album") {
+      const detail = await client.getAlbum(playSource.album.id);
+      setSelectedArtist(playSource.artistName || null);
+      setSelectedPlaylist(null);
+      setSelectedAlbum(detail);
+    } else if (playSource.kind === "artist") {
+      openArtist(playSource.artistName);
+    } else if (playSource.kind === "playlist") {
+      const detail = await client.getPlaylist(playSource.playlist.id);
+      setSelectedAlbum(null);
+      setSelectedArtist(null);
+      setSelectedPlaylist(detail);
+      setTab("playlists");
+    } else {
+      setSelectedAlbum(null);
+      setSelectedArtist(null);
+      setSelectedPlaylist(null);
+      setTab("tracks");
     }
   };
 
@@ -180,13 +364,51 @@ export function App() {
     setPlaylists(pl.items);
   };
 
+  const selectedPlaylistTracks = useMemo(() => {
+    if (!selectedPlaylist?.items) return [];
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    return selectedPlaylist.items.map((item) => byId.get(item.track_id)).filter((t): t is Track => Boolean(t));
+  }, [selectedPlaylist, tracks]);
+
+  const handleToggleFavorite = async (trackId: string) => {
+    const wasFav = favoriteTrackIds.has(trackId);
+    setFavoriteTrackIds((prev) => {
+      const next = new Set(prev);
+      if (wasFav) next.delete(trackId);
+      else next.add(trackId);
+      return next;
+    });
+    const favId =
+      favoritePlaylistId ||
+      playlists.find((p) => p.name.toLowerCase() === "favorites")?.id ||
+      (await client.createPlaylist("Favorites")).id;
+    const pl = await client.getPlaylist(favId);
+    const ids = (pl.items || []).map((i) => i.track_id);
+    const nextIds = wasFav ? ids.filter((id) => id !== trackId) : ids.includes(trackId) ? ids : [...ids, trackId];
+    const updated = await client.replacePlaylistItems(favId, nextIds);
+    setFavoritePlaylistId(favId);
+    setFavoriteTrackIds(new Set(nextIds));
+    if (selectedPlaylist?.id === favId) setSelectedPlaylist(updated);
+    const list = (await client.listPlaylists()).items.sort((a, b) => {
+      const af = a.name.toLowerCase() === "favorites" ? 0 : 1;
+      const bf = b.name.toLowerCase() === "favorites" ? 0 : 1;
+      return af !== bf ? af - bf : a.name.localeCompare(b.name);
+    });
+    setPlaylists(list);
+  };
+
   const handleAddToPlaylist = async (playlistId: string, trackId: string) => {
     const pl = await client.getPlaylist(playlistId);
     const ids = (pl.items || []).map((i) => i.track_id);
-    await client.replacePlaylistItems(playlistId, [...ids, trackId]);
-    const refreshed = await client.listPlaylists();
-    setPlaylists(refreshed.items);
-    setStatusMessage(`Added track to "${pl.name}"`);
+    if (!ids.includes(trackId)) {
+      const updated = await client.replacePlaylistItems(playlistId, [...ids, trackId]);
+      if (selectedPlaylist?.id === playlistId) setSelectedPlaylist(updated);
+      const refreshed = await client.listPlaylists();
+      setPlaylists(refreshed.items);
+      setStatusMessage(`Added track to "${pl.name}"`);
+    } else {
+      setStatusMessage(`Already in "${pl.name}"`);
+    }
   };
 
   const pollScanJob = async (initial: ScanJob): Promise<ScanJob> => {
@@ -268,14 +490,28 @@ export function App() {
         ref={audioRef}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
+          const posMs = el.currentTime * 1000;
           const durMs = Number.isFinite(el.duration) ? el.duration * 1000 : undefined;
-          engine.setProgress(el.currentTime * 1000, durMs);
+          engine.setProgress(posMs, durMs);
+          if (currentTrack && scrobbledRef.current !== currentTrack.id) {
+            const effectiveDur = durMs || currentTrack.durationMs;
+            if (posMs >= scrobbleThresholdMs(effectiveDur)) {
+              scrobbledRef.current = currentTrack.id;
+              void client.recordPlaybackEvent(currentTrack.id, posMs, posMs, false).catch(() => undefined);
+            }
+          }
         }}
         onEnded={() => {
           if (currentTrack) {
+            scrobbledRef.current = null;
             void client.recordPlaybackEvent(currentTrack.id, currentTrack.durationMs, currentTrack.durationMs, true).catch(() => undefined);
           }
-          engine.next();
+          const repeatOne = player.repeatMode === "one";
+          engine.next(true);
+          if (repeatOne && audioRef.current) {
+            audioRef.current.currentTime = 0;
+            void audioRef.current.play().then(() => engine.setStatus("playing")).catch(() => undefined);
+          }
         }}
         onError={() => engine.setStatus("error", "Audio playback error")}
       />
@@ -283,12 +519,15 @@ export function App() {
       <aside className="sidebar">
         <div className="brand">enfilade</div>
         <nav>
-          {(["albums", "artists", "tracks", "search", "playlists", "library"] as Tab[]).map((t) => (
-            <button key={t} className={tab === t ? "active" : ""} onClick={() => { setTab(t); setSelectedAlbum(null); }}>
+          {(["artists", "albums", "tracks", "search", "playlists", "library"] as Tab[]).map((t) => (
+            <button key={t} className={tab === t ? "active" : ""} onClick={() => { setTab(t); setSelectedAlbum(null); setSelectedArtist(null); }}>
               {t[0].toUpperCase() + t.slice(1)}
             </button>
           ))}
         </nav>
+        <button className="shuffle-btn" disabled={tracks.length === 0} onClick={() => { setPlaySource({ kind: "all_tracks" }); engine.playQueue(shuffle(tracks).map(toQueueTrack), 0); }}>
+          Shuffle All
+        </button>
         <div className="sidebar-footer">
           <button className="ghost" onClick={handleLogout}>Sign out</button>
         </div>
@@ -297,58 +536,153 @@ export function App() {
       <main className="main">
         {statusMessage && <div className="banner">{statusMessage}</div>}
 
-        {tab === "albums" && !selectedAlbum && (
+        {selectedAlbum && (
           <section>
-            <h2>Albums</h2>
+            <div className="toolbar">
+              <div className="toolbar-left">
+                <button className="ghost" onClick={() => setSelectedAlbum(null)}>
+                  ← {selectedArtist || "Albums"}
+                </button>
+                <Artwork client={client} artworkId={selectedAlbum.album.artwork_id} className="art-sm" />
+                <div>
+                  <h2 style={{ margin: 0 }} title={selectedAlbum.album.title}>{selectedAlbum.album.title}</h2>
+                  <div className="muted" title={selectedAlbum.album.artist_name || "Unknown Artist"}>{selectedAlbum.album.artist_name || "Unknown Artist"} · {selectedAlbum.tracks.length} tracks</div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button onClick={() => { setPlaySource({ kind: "album", album: selectedAlbum.album, artistName: selectedArtist || undefined }); engine.playQueue(selectedAlbum.tracks.map(toQueueTrack), 0); }}>
+                  Play
+                </button>
+                <button className="ghost" onClick={() => { setPlaySource({ kind: "album", album: selectedAlbum.album, artistName: selectedArtist || undefined }); engine.playQueue(shuffle(selectedAlbum.tracks).map(toQueueTrack), 0); }}>
+                  Shuffle Album
+                </button>
+              </div>
+            </div>
+            <TrackTable
+              tracks={selectedAlbum.tracks}
+              playlists={playlists}
+              onPlay={(idx) => { setPlaySource({ kind: "album", album: selectedAlbum.album, artistName: selectedArtist || undefined }); engine.playQueue(selectedAlbum.tracks.map(toQueueTrack), idx); }}
+              onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
+              onAddToPlaylist={handleAddToPlaylist}
+              favoriteTrackIds={favoriteTrackIds}
+              onToggleFavorite={handleToggleFavorite}
+            />
+          </section>
+        )}
+
+        {!selectedAlbum && tab === "artists" && !selectedArtist && (
+          <section>
+            <h2>Artists ({artistsSummary.length})</h2>
             <div className="grid">
-              {albums.map((al) => (
+              {artistsSummary.map((ar) => (
+                <button key={ar.name} className="card" onClick={() => setSelectedArtist(ar.name)}>
+                  <Artwork client={client} artworkId={ar.artworkId} className="art-card" />
+                  <div className="card-title" title={ar.name}>{ar.name}</div>
+                  <div className="muted">{ar.albums.size} albums · {ar.trackCount} tracks</div>
+                </button>
+              ))}
+              {artistsSummary.length === 0 && <p className="muted">No artists indexed yet. Add a folder in Library.</p>}
+            </div>
+          </section>
+        )}
+
+        {!selectedAlbum && tab === "artists" && selectedArtist && (
+          <section>
+            <div className="toolbar">
+              <div className="toolbar-left">
+                <button className="ghost" onClick={() => setSelectedArtist(null)}>← Artists</button>
+                <div>
+                  <h2 style={{ margin: 0 }} title={selectedArtist}>{selectedArtist}</h2>
+                  <div className="muted">
+                    {selectedArtistAlbums.length > 0 ? `${selectedArtistAlbums.length} albums · ` : ""}{selectedArtistTracks.length} tracks
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button onClick={() => { setPlaySource({ kind: "artist", artistName: selectedArtist }); engine.playQueue(selectedArtistTracks.map(toQueueTrack), 0); }}>
+                  Play
+                </button>
+                <button className="ghost" onClick={() => { setPlaySource({ kind: "artist", artistName: selectedArtist }); engine.playQueue(shuffle(selectedArtistTracks).map(toQueueTrack), 0); }}>
+                  Shuffle Artist
+                </button>
+              </div>
+            </div>
+            {selectedArtistAlbums.length > 1 && (
+              <div style={{ marginBottom: 20 }}>
+                <div className="muted" style={{ marginBottom: 8 }}>Albums</div>
+                <div className="grid">
+                  {selectedArtistAlbums.map((al) => (
+                    <button
+                      key={al.id}
+                      className="card"
+                      onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
+                    >
+                      <Artwork client={client} artworkId={al.artwork_id} className="art-card" />
+                      <div className="card-title">{al.title}</div>
+                      <div className="muted">{al.track_count || 0} tracks</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <TrackTable
+              tracks={selectedArtistTracks}
+              playlists={playlists}
+              onPlay={(idx) => { setPlaySource({ kind: "artist", artistName: selectedArtist }); engine.playQueue(selectedArtistTracks.map(toQueueTrack), idx); }}
+              onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
+              onAddToPlaylist={handleAddToPlaylist}
+              favoriteTrackIds={favoriteTrackIds}
+              onToggleFavorite={handleToggleFavorite}
+            />
+          </section>
+        )}
+
+        {!selectedAlbum && tab === "albums" && (
+          <section>
+            <div className="toolbar">
+              <h2 style={{ margin: 0 }}>Albums ({sortedAlbums.length})</h2>
+              <div className="sort-group">
+                <span className="muted">Sort:</span>
+                <button className={sortMode === "artist" ? "chip active" : "chip"} onClick={() => setSortMode("artist")}>Artist</button>
+                <button className={sortMode === "title" ? "chip active" : "chip"} onClick={() => setSortMode("title")}>Title</button>
+              </div>
+            </div>
+            <div className="grid">
+              {sortedAlbums.map((al) => (
                 <button
                   key={al.id}
                   className="card"
                   onClick={async () => setSelectedAlbum(await client.getAlbum(al.id))}
                 >
-                  <div className="card-title">{al.title}</div>
-                  <div className="muted">{al.artist_name || "Unknown"} · {al.track_count || 0} tracks</div>
+                  <Artwork client={client} artworkId={al.artwork_id} className="art-card" />
+                  <div className="card-title" title={al.title}>{al.title}</div>
+                  <div className="muted" title={al.artist_name || "Unknown"}>{al.artist_name || "Unknown"} · {al.track_count || 0} tracks</div>
                 </button>
               ))}
-              {albums.length === 0 && <p className="muted">No albums indexed yet. Add a folder in Library.</p>}
+              {sortedAlbums.length === 0 && <p className="muted">No albums indexed yet. Add a folder in Library.</p>}
             </div>
           </section>
         )}
 
-        {tab === "albums" && selectedAlbum && (
+        {!selectedAlbum && tab === "tracks" && (
           <section>
-            <button className="ghost" onClick={() => setSelectedAlbum(null)}>← Back to Albums</button>
-            <h2>{selectedAlbum.album.title}</h2>
-            <p className="muted">{selectedAlbum.album.artist_name}</p>
+            <div className="toolbar">
+              <h2 style={{ margin: 0 }}>Tracks ({sortedTracks.length})</h2>
+              <div className="sort-group">
+                <span className="muted">Sort:</span>
+                <button className={sortMode === "artist" ? "chip active" : "chip"} onClick={() => setSortMode("artist")}>Artist</button>
+                <button className={sortMode === "title" ? "chip active" : "chip"} onClick={() => setSortMode("title")}>Title</button>
+                <button className={sortMode === "album" ? "chip active" : "chip"} onClick={() => setSortMode("album")}>Album</button>
+              </div>
+            </div>
             <TrackTable
-              tracks={selectedAlbum.tracks}
+              tracks={sortedTracks}
               playlists={playlists}
-              onPlay={(idx) => engine.playQueue(selectedAlbum.tracks.map(toQueueTrack), idx)}
+              onPlay={(idx) => { setPlaySource({ kind: "all_tracks" }); engine.playQueue(sortedTracks.map(toQueueTrack), idx); }}
               onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
               onAddToPlaylist={handleAddToPlaylist}
-            />
-          </section>
-        )}
-
-        {tab === "artists" && (
-          <section>
-            <h2>Artists</h2>
-            <ul className="list">
-              {artists.map((a) => <li key={a.id}>{a.name}</li>)}
-            </ul>
-          </section>
-        )}
-
-        {tab === "tracks" && (
-          <section>
-            <h2>Tracks</h2>
-            <TrackTable
-              tracks={tracks}
-              playlists={playlists}
-              onPlay={(idx) => engine.playQueue(tracks.map(toQueueTrack), idx)}
-              onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
-              onAddToPlaylist={handleAddToPlaylist}
+              favoriteTrackIds={favoriteTrackIds}
+              onToggleFavorite={handleToggleFavorite}
             />
           </section>
         )}
@@ -371,11 +705,13 @@ export function App() {
               onPlay={(idx) => engine.playQueue(searchTracks.map(toQueueTrack), idx)}
               onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
               onAddToPlaylist={handleAddToPlaylist}
+              favoriteTrackIds={favoriteTrackIds}
+              onToggleFavorite={handleToggleFavorite}
             />
           </section>
         )}
 
-        {tab === "playlists" && (
+        {tab === "playlists" && !selectedPlaylist && (
           <section>
             <h2>Playlists</h2>
             <form className="inline-form" onSubmit={handleCreatePlaylist}>
@@ -390,19 +726,51 @@ export function App() {
             <ul className="list">
               {playlists.map((pl) => (
                 <li key={pl.id} className="list-row">
-                  <span>{pl.name} <span className="muted">({pl.item_count} tracks)</span></span>
-                  <button
-                    className="ghost"
-                    onClick={async () => {
-                      await client.deletePlaylist(pl.id);
-                      setPlaylists((await client.listPlaylists()).items);
-                    }}
-                  >
-                    Delete
+                  <button className="link" onClick={async () => setSelectedPlaylist(await client.getPlaylist(pl.id))}>
+                    {pl.name} <span className="muted">({pl.item_count} tracks)</span>
                   </button>
+                  {pl.name.toLowerCase() !== "favorites" && (
+                    <button
+                      className="ghost"
+                      onClick={() => setPendingDeletePlaylist(pl)}
+                    >
+                      Delete
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
+          </section>
+        )}
+
+        {tab === "playlists" && selectedPlaylist && (
+          <section>
+            <div className="toolbar">
+              <div className="toolbar-left">
+                <button className="ghost" onClick={() => setSelectedPlaylist(null)}>← Playlists</button>
+                <div>
+                  <h2 style={{ margin: 0 }}>{selectedPlaylist.name}</h2>
+                  <div className="muted">{selectedPlaylistTracks.length} tracks</div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button disabled={selectedPlaylistTracks.length === 0} onClick={() => { setPlaySource({ kind: "playlist", playlist: selectedPlaylist }); engine.playQueue(selectedPlaylistTracks.map(toQueueTrack), 0); }}>
+                  Play
+                </button>
+                <button className="ghost" disabled={selectedPlaylistTracks.length === 0} onClick={() => { setPlaySource({ kind: "playlist", playlist: selectedPlaylist }); engine.playQueue(shuffle(selectedPlaylistTracks).map(toQueueTrack), 0); }}>
+                  Shuffle Playlist
+                </button>
+              </div>
+            </div>
+            <TrackTable
+              tracks={selectedPlaylistTracks}
+              playlists={playlists}
+              onPlay={(idx) => { setPlaySource({ kind: "playlist", playlist: selectedPlaylist }); engine.playQueue(selectedPlaylistTracks.map(toQueueTrack), idx); }}
+              onEnqueue={(t) => engine.enqueue(toQueueTrack(t))}
+              onAddToPlaylist={handleAddToPlaylist}
+              favoriteTrackIds={favoriteTrackIds}
+              onToggleFavorite={handleToggleFavorite}
+            />
           </section>
         )}
 
@@ -458,24 +826,59 @@ export function App() {
       )}
 
       <footer className="player-bar">
-        <div className="now-playing">
-          {currentTrack ? (
-            <>
-              <div className="np-title">{currentTrack.title}</div>
-              <div className="muted">{currentTrack.artist}{currentTrack.codec ? ` · ${currentTrack.codec.toUpperCase()}` : ""}</div>
-            </>
-          ) : (
-            <span className="muted">Nothing playing</span>
-          )}
+        <div className="now-playing np-wrap">
+          <Artwork client={client} artworkId={currentTrack?.artworkId} className="art-sm" />
+          <div className="np-text">
+            {currentTrack ? (
+              <>
+                <button className="link np-title" title={currentTrack.title} onClick={() => void openPlaySource()}>
+                  {currentTrack.title}
+                </button>
+                <button
+                  className="link muted"
+                  title={`${currentTrack.artist}${currentTrack.codec ? ` · ${currentTrack.codec.toUpperCase()}` : ""}`}
+                  onClick={() => openArtist(currentTrack.artist.split(",")[0].trim() || "Unknown Artist")}
+                >
+                  {currentTrack.artist}{currentTrack.codec ? ` · ${currentTrack.codec.toUpperCase()}` : ""}
+                </button>
+                {player.error && <div className="error">{player.error}</div>}
+              </>
+            ) : (
+              <span className="muted">Nothing playing</span>
+            )}
+          </div>
         </div>
 
         <div className="controls">
           <div className="buttons">
+            {currentTrack && (
+              <button className="ghost" onClick={() => void handleToggleFavorite(currentTrack.id)} aria-label="Toggle favorite">
+                {favoriteTrackIds.has(currentTrack.id) ? "♥" : "♡"}
+              </button>
+            )}
+            <button className={player.repeatMode !== "off" ? "chip active" : "chip"} onClick={() => engine.cycleRepeatMode()}>
+              Repeat: {player.repeatMode === "off" ? "Off" : player.repeatMode === "all" ? "All" : "One"}
+            </button>
             <button className="ghost" onClick={() => engine.previous()}>Prev</button>
             <button
               onClick={() => {
-                if (player.status === "playing") engine.setStatus("paused");
-                else if (currentTrack) engine.setStatus("playing");
+                if (player.status === "playing") {
+                  engine.setStatus("paused");
+                } else if (currentTrack) {
+                  engine.setStatus("playing");
+                } else if (selectedAlbum && selectedAlbum.tracks.length > 0) {
+                  setPlaySource({ kind: "album", album: selectedAlbum.album, artistName: selectedArtist || undefined });
+                  engine.playQueue(selectedAlbum.tracks.map(toQueueTrack), 0);
+                } else if (tab === "artists" && selectedArtist && selectedArtistTracks.length > 0) {
+                  setPlaySource({ kind: "artist", artistName: selectedArtist });
+                  engine.playQueue(selectedArtistTracks.map(toQueueTrack), 0);
+                } else if (tab === "playlists" && selectedPlaylist && selectedPlaylistTracks.length > 0) {
+                  setPlaySource({ kind: "playlist", playlist: selectedPlaylist });
+                  engine.playQueue(selectedPlaylistTracks.map(toQueueTrack), 0);
+                } else if (sortedTracks.length > 0) {
+                  setPlaySource({ kind: "all_tracks" });
+                  engine.playQueue(sortedTracks.map(toQueueTrack), 0);
+                }
               }}
             >
               {player.status === "playing" ? "Pause" : "Play"}
@@ -509,6 +912,37 @@ export function App() {
           </button>
         </div>
       </footer>
+
+      {pendingDeletePlaylist && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="del-pl-title">
+          <div className="modal-card">
+            <h3 id="del-pl-title" style={{ margin: 0 }}>Delete playlist?</h3>
+            <p className="muted" style={{ margin: 0 }}>
+              Delete &ldquo;{pendingDeletePlaylist.name}&rdquo; ({pendingDeletePlaylist.item_count} tracks)?
+            </p>
+            <div className="modal-actions">
+              <button className="ghost" onClick={() => setPendingDeletePlaylist(null)}>Cancel</button>
+              <button
+                className="danger-btn"
+                onClick={async () => {
+                  const target = pendingDeletePlaylist;
+                  setPendingDeletePlaylist(null);
+                  await client.deletePlaylist(target.id);
+                  const refreshed = (await client.listPlaylists()).items.sort((a, b) => {
+                    const af = a.name.toLowerCase() === "favorites" ? 0 : 1;
+                    const bf = b.name.toLowerCase() === "favorites" ? 0 : 1;
+                    return af !== bf ? af - bf : a.name.localeCompare(b.name);
+                  });
+                  setPlaylists(refreshed);
+                  setStatusMessage(`Deleted playlist "${target.name}"`);
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -516,12 +950,16 @@ export function App() {
 function TrackTable({
   tracks,
   playlists,
+  favoriteTrackIds,
+  onToggleFavorite,
   onPlay,
   onEnqueue,
   onAddToPlaylist,
 }: {
   tracks: Track[];
   playlists: Playlist[];
+  favoriteTrackIds: Set<string>;
+  onToggleFavorite: (trackId: string) => void;
   onPlay: (index: number) => void;
   onEnqueue: (track: Track) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
@@ -543,14 +981,30 @@ function TrackTable({
         {tracks.map((t, i) => (
           <tr key={t.id}>
             <td>{t.track_number || i + 1}</td>
-            <td><button className="link" onClick={() => onPlay(i)}>{t.title}</button></td>
-            <td className="muted">{t.artists?.join(", ") || "—"}</td>
+            <td><button className="link" title={t.title} onClick={() => onPlay(i)}>{t.title}</button></td>
+            <td className="muted" title={t.artists?.join(", ") || ""}>{t.artists?.join(", ") || "—"}</td>
             <td className="muted">{t.files?.[0]?.codec?.toUpperCase() || "—"}</td>
             <td className="muted">{formatTime(t.duration_ms)}</td>
             <td className="actions">
+              <button className="ghost" onClick={() => onToggleFavorite(t.id)} aria-label="Toggle favorite">
+                {favoriteTrackIds.has(t.id) ? "♥" : "♡"}
+              </button>
               <button className="ghost" onClick={() => onEnqueue(t)}>+ Queue</button>
-              {playlists[0] && (
-                <button className="ghost" onClick={() => onAddToPlaylist(playlists[0].id, t.id)}>+ Playlist</button>
+              {playlists.length > 0 && (
+                <select
+                  defaultValue=""
+                  aria-label="Add to playlist"
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    e.target.value = "";
+                    if (pid) onAddToPlaylist(pid, t.id);
+                  }}
+                >
+                  <option value="">+ Playlist</option>
+                  {playlists.map((pl) => (
+                    <option key={pl.id} value={pl.id}>{pl.name}</option>
+                  ))}
+                </select>
               )}
             </td>
           </tr>
