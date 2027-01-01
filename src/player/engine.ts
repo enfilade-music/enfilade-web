@@ -54,6 +54,18 @@ export class PlayerEngine {
     return this.state.queue[this.state.currentIndex];
   }
 
+  getNextTrack(): QueueTrack | null {
+    if (this.state.queue.length === 0 || this.state.currentIndex < 0) return null;
+    if (this.state.repeatMode === "one") {
+      return this.state.queue[this.state.currentIndex];
+    }
+    const nextIdx = this.state.currentIndex + 1;
+    if (nextIdx < this.state.queue.length) {
+      return this.state.queue[nextIdx];
+    }
+    return this.state.repeatMode === "all" ? this.state.queue[0] : null;
+  }
+
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     listener(this.getState());
