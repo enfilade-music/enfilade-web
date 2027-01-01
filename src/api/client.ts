@@ -246,6 +246,20 @@ export class EnfiladeClient {
     return this.request("POST", `/api/v1/albums/${encodeURIComponent(id)}/fetch-artwork`);
   }
 
+  async uploadAlbumArtwork(id: string, file: File): Promise<{ artwork_id: string; source: string }> {
+    const headers: Record<string, string> = { "Content-Type": file.type || "image/jpeg" };
+    if (this.accessToken) headers.Authorization = `Bearer ${this.accessToken}`;
+    const resp = await fetch(`${this.baseUrl}/api/v1/albums/${encodeURIComponent(id)}/artwork`, {
+      method: "POST",
+      headers,
+      body: await file.arrayBuffer(),
+    });
+    if (!resp.ok) {
+      throw new Error(`Upload failed (HTTP ${resp.status})`);
+    }
+    return resp.json();
+  }
+
   listTracks(limit = 100, cursor?: string): Promise<Page<Track>> {
     const q = new URLSearchParams({ limit: String(limit) });
     if (cursor) q.set("cursor", cursor);

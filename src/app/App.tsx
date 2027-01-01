@@ -1079,7 +1079,7 @@ export function App() {
             >
               Shuffle Album
             </button>
-            {!albumMenu.album.artwork_id && (
+            {me?.role === "admin" && !albumMenu.album.artwork_id && (
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -1089,6 +1089,33 @@ export function App() {
                 }}
               >
                 Fetch Cover Art
+              </button>
+            )}
+            {me?.role === "admin" && (
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  const target = albumMenu.album;
+                  setAlbumMenu(null);
+                  const input = document.createElement("input");
+                  input.type = "file";
+                  input.accept = "image/jpeg,image/png,image/webp";
+                  input.onchange = async () => {
+                    const file = input.files?.[0];
+                    if (!file) return;
+                    setStatusMessage(`Uploading cover for "${target.title}"...`);
+                    try {
+                      await client.uploadAlbumArtwork(target.id, file);
+                      await loadLibrary();
+                      setStatusMessage(`Cover uploaded for "${target.title}"`);
+                    } catch (err) {
+                      setStatusMessage(err instanceof Error ? err.message : "Upload failed");
+                    }
+                  };
+                  input.click();
+                }}
+              >
+                Upload Cover Art
               </button>
             )}
           </div>
