@@ -124,6 +124,8 @@ export function App() {
   const engine = useMemo(() => new PlayerEngine(), []);
   const scrobbleQueue = useMemo(() => new OfflineScrobbleQueue(), []);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadedRef = useRef<{ trackId: string; url: string } | null>(null);
   const activeTrackRef = useRef<string | null>(null);
   const scrobbledRef = useRef<string | null>(null);
 
@@ -190,11 +192,31 @@ export function App() {
         activeTrackRef.current = current.id;
         void (async () => {
           try {
-            const { stream_token } = await client.issueStreamToken(current.id);
-            if (activeTrackRef.current !== current.id) return;
-            audio.src = client.streamUrl(current.id, stream_token, "direct");
+            const pre = preloadedRef.current;
+            let srcUrl: string;
+            if (pre && pre.trackId === current.id) {
+              srcUrl = pre.url;
+              preloadedRef.current = null;
+            } else {
+              const { stream_token } = await client.issueStreamToken(current.id);
+              if (activeTrackRef.current !== current.id) return;
+              srcUrl = client.streamUrl(current.id, stream_token, "direct");
+            }
+            audio.src = srcUrl;
             await audio.play();
             engine.setStatus("playing");
+            const nextTrack = engine.getNextTrack();
+            if (nextTrack && preloadedRef.current?.trackId !== nextTrack.id) {
+              void client.issueStreamToken(nextTrack.id).then(({ stream_token }) => {
+                if (activeTrackRef.current !== current.id) return;
+                const nextUrl = client.streamUrl(nextTrack.id, stream_token, "direct");
+                preloadedRef.current = { trackId: nextTrack.id, url: nextUrl };
+                if (preloadAudioRef.current) {
+                  preloadAudioRef.current.src = nextUrl;
+                  preloadAudioRef.current.load();
+                }
+              }).catch(() => undefined);
+            }
           } catch (err) {
             if (activeTrackRef.current !== current.id) return;
             engine.setStatus("error", err instanceof Error ? err.message : "Stream error");
@@ -370,6 +392,19 @@ export function App() {
     setSelectedPlaylist(null);
     setSelectedArtist(name);
     setTab("artists");
+  };
+
+  const openAlbumByTrack = async (track: Track) => {
+    const artistName = track.artists?.[0]?.trim() || "Unknown Artist";
+    const match =
+      albums.find((a) => a.title === track.album_title && (!a.artist_name || a.artist_name === artistName)) ||
+      albums.find((a) => a.title === track.album_title);
+    if (!match) return;
+    const detail = await client.getAlbum(match.id);
+    setSelectedArtist(null);
+    setSelectedPlaylist(null);
+    setSelectedAlbum(detail);
+    setTab("albums");
   };
 
   const openPlaySource = async () => {
@@ -550,6 +585,7 @@ export function App() {
 
   return (
     <div className="app-shell">
+      <audio ref={preloadAudioRef} preload="auto" style={{ display: "none" }} />
       <audio
         ref={audioRef}
         onTimeUpdate={(e) => {
@@ -760,6 +796,8 @@ export function App() {
               onAddToPlaylist={handleAddToPlaylist}
               favoriteTrackIds={favoriteTrackIds}
               onToggleFavorite={handleToggleFavorite}
+              onOpenArtist={openArtist}
+              onOpenAlbum={(t) => void openAlbumByTrack(t)}
             />
           </section>
         )}
@@ -784,6 +822,8 @@ export function App() {
               onAddToPlaylist={handleAddToPlaylist}
               favoriteTrackIds={favoriteTrackIds}
               onToggleFavorite={handleToggleFavorite}
+              onOpenArtist={openArtist}
+              onOpenAlbum={(t) => void openAlbumByTrack(t)}
             />
           </section>
         )}
@@ -1164,6 +1204,8 @@ function TrackTable({
   onPlay,
   onEnqueue,
   onAddToPlaylist,
+  onOpenArtist,
+  onOpenAlbum,
 }: {
   tracks: Track[];
   playlists: Playlist[];
@@ -1172,6 +1214,8 @@ function TrackTable({
   onPlay: (index: number) => void;
   onEnqueue: (track: Track) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
+  onOpenArtist?: (artistName: string) => void;
+  onOpenAlbum?: (track: Track) => void;
 }) {
   if (tracks.length === 0) return <p className="muted">No tracks.</p>;
   return (
@@ -1181,17 +1225,34 @@ function TrackTable({
           <th>#</th>
           <th>Title</th>
           <th>Artist</th>
+          <th>Album</th>
           <th>Codec</th>
           <th>Time</th>
           <th />
         </tr>
       </thead>
       <tbody>
-        {tracks.map((t, i) => (
+        {tracks.map((t, i) => {
+          const artistLabel = t.artists?.join(", ") || "—";
+          const firstArtist = t.artists?.[0]?.trim() || "";
+          return (
           <tr key={t.id}>
             <td>{t.track_number || i + 1}</td>
             <td><button className="link" title={t.title} onClick={() => onPlay(i)}>{t.title}</button></td>
-            <td className="muted" title={t.artists?.join(", ") || ""}>{t.artists?.join(", ") || "—"}</td>
+            <td className="muted" title={artistLabel}>
+              {onOpenArtist && firstArtist ? (
+                <button className="link muted" title={artistLabel} onClick={() => onOpenArtist(firstArtist)}>{artistLabel}</button>
+              ) : (
+                artistLabel
+              )}
+            </td>
+            <td className="muted" title={t.album_title || ""}>
+              {onOpenAlbum && t.album_title ? (
+                <button className="link muted" title={t.album_title} onClick={() => onOpenAlbum(t)}>{t.album_title}</button>
+              ) : (
+                t.album_title || "—"
+              )}
+            </td>
             <td className="muted">{t.files?.[0]?.codec?.toUpperCase() || "—"}</td>
             <td className="muted">{formatTime(t.duration_ms)}</td>
             <td className="actions">
@@ -1217,7 +1278,8 @@ function TrackTable({
               )}
             </td>
           </tr>
-        ))}
+          );
+        })}
       </tbody>
     </table>
   );
